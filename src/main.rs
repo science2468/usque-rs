@@ -78,7 +78,7 @@ enum Commands {
         no_tunnel_ipv6: bool,
         #[arg(short, long, default_value = "consumer-masque.cloudflareclient.com")]
         sni_address: String,
-        #[arg(short, long, default_value_t = 30)]
+        #[arg(short, long, default_value_t = 4)]
         keepalive_period: u64,
         #[arg(short, long, default_value_t = 1280)]
         mtu: u32,

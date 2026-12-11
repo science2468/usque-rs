@@ -16,7 +16,7 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const STABLE_SESSION_DURATION: Duration = Duration::from_secs(30);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
-const QUIC_IDLE_TIMEOUT: u64 = 90_000;
+const QUIC_IDLE_TIMEOUT: u64 = 5_000;
 
 /// Configuration for a MASQUE tunnel session.
 pub struct TunnelConfig {
