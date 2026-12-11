@@ -76,7 +76,7 @@ fn format_duration(d: Duration) -> String {
     }
 }
 
-/// Run the MASQUE tunnel, reconnecting on-demand when traffic arrives.
+/// Run the MASQUE tunnel, reconnecting automatically when the session ends.
 pub async fn maintain_tunnel(
     config: &Config,
     tunnel_cfg: &TunnelConfig,
@@ -86,42 +86,29 @@ pub async fn maintain_tunnel(
         .map_err(|e| anyhow::anyhow!("failed to create async TUN device: {e}"))?;
     let (mut tun_reader, mut tun_writer) = tokio::io::split(async_dev);
 
-    // Buffer for the first packet on reconnection
-    let mtu = tunnel_cfg.mtu as usize;
-    let mut pending_pkt: Option<Vec<u8>> = None;
+    let mut reconnect_delay = Duration::from_secs(1);
 
     loop {
-        // If we have no pending packet, wait for TUN traffic before connecting
-        if pending_pkt.is_none() {
-            eprint!("\r\x1b[2K[idle] Waiting for traffic...");
-            let mut wait_buf = vec![0u8; mtu + 128];
-            let n = tokio::io::AsyncReadExt::read(&mut tun_reader, &mut wait_buf).await?;
-            if n == 0 {
-                bail!("TUN device closed");
-            }
-            wait_buf.truncate(n);
-            pending_pkt = Some(wait_buf);
-        }
-
         eprintln!("\r\x1b[2K[connecting] {} ...", tunnel_cfg.endpoint);
 
-        match run_tunnel_session(
-            config,
-            tunnel_cfg,
-            &mut tun_reader,
-            &mut tun_writer,
-            &mut pending_pkt,
-        )
-        .await
-        {
+        match run_tunnel_session(config, tunnel_cfg, &mut tun_reader, &mut tun_writer).await {
             Ok(()) => {
                 eprintln!("\r\x1b[2K[disconnected] Session ended");
+                reconnect_delay = Duration::from_secs(1);
             }
             Err(e) => {
                 eprintln!("\r\x1b[2K[error] {e:#}");
             }
         }
-        // Loop back to idle
+
+        eprintln!(
+            "\r\x1b[2K[reconnecting] Retrying in {}s",
+            reconnect_delay.as_secs()
+        );
+        tokio::time::sleep(reconnect_delay).await;
+        reconnect_delay = reconnect_delay
+            .saturating_mul(2)
+            .min(Duration::from_secs(30));
     }
 }
 
@@ -130,7 +117,6 @@ async fn run_tunnel_session<R, W>(
     tunnel_cfg: &TunnelConfig,
     tun_reader: &mut R,
     tun_writer: &mut W,
-    pending_pkt: &mut Option<Vec<u8>>,
 ) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -380,19 +366,6 @@ where
         flow_prefix.extend_from_slice(&tmp[..len]);
     }
     flow_prefix.push(0x00);
-
-    if let Some(mut pkt) = pending_pkt.take() {
-        if packet::prepare_outgoing(&mut pkt).is_ok() {
-            let mut dgram = Vec::with_capacity(flow_prefix.len() + pkt.len());
-            dgram.extend_from_slice(&flow_prefix);
-            dgram.extend_from_slice(&pkt);
-            let pkt_len = pkt.len() as u64;
-            if conn.dgram_send_vec(dgram).is_ok() {
-                stats.tx_packets.fetch_add(1, Ordering::Relaxed);
-                stats.tx_bytes.fetch_add(pkt_len, Ordering::Relaxed);
-            }
-        }
-    }
 
     // Main data forwarding loop
     let mtu = tunnel_cfg.mtu as usize;

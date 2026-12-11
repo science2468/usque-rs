@@ -21,7 +21,7 @@ Since my router is a literal **hot potato**, I wanted to get this working with z
 - Uses a hardcoded initial packet size.
 
 **usque-rs (Rust):**
-- Reconnects on-demand.
+- Reconnects automatically after disconnections.
 - Tries to grow the packet size on the fly using protocol-supported PMTU discovery :tm:.
 
 ## Is it PQC ready?
