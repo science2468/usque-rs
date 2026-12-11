@@ -12,6 +12,11 @@ use crate::packet;
 use crate::tls;
 
 const MAX_DATAGRAM_SIZE: usize = 1350;
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const STABLE_SESSION_DURATION: Duration = Duration::from_secs(30);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
+const QUIC_IDLE_TIMEOUT: u64 = 90_000;
 
 /// Configuration for a MASQUE tunnel session.
 pub struct TunnelConfig {
@@ -87,17 +92,27 @@ pub async fn maintain_tunnel(
     let (mut tun_reader, mut tun_writer) = tokio::io::split(async_dev);
 
     let mut reconnect_delay = Duration::from_secs(1);
+    let mut reconnect_attempt = 0u64;
 
     loop {
-        eprintln!("\r\x1b[2K[connecting] {} ...", tunnel_cfg.endpoint);
+        reconnect_attempt += 1;
+        eprintln!(
+            "\r\x1b[2K[connecting attempt={reconnect_attempt}] {} ...",
+            tunnel_cfg.endpoint
+        );
 
         match run_tunnel_session(config, tunnel_cfg, &mut tun_reader, &mut tun_writer).await {
-            Ok(()) => {
-                eprintln!("\r\x1b[2K[disconnected] Session ended");
-                reconnect_delay = Duration::from_secs(1);
+            Ok(session_duration) => {
+                eprintln!(
+                    "\r\x1b[2K[disconnected] Session ended after {}",
+                    format_duration(session_duration)
+                );
+                if session_duration >= STABLE_SESSION_DURATION {
+                    reconnect_delay = Duration::from_secs(1);
+                }
             }
             Err(e) => {
-                eprintln!("\r\x1b[2K[error] {e:#}");
+                eprintln!("\r\x1b[2K[connection failed] {e:#}");
             }
         }
 
@@ -106,9 +121,7 @@ pub async fn maintain_tunnel(
             reconnect_delay.as_secs()
         );
         tokio::time::sleep(reconnect_delay).await;
-        reconnect_delay = reconnect_delay
-            .saturating_mul(2)
-            .min(Duration::from_secs(30));
+        reconnect_delay = reconnect_delay.saturating_mul(2).min(MAX_RECONNECT_DELAY);
     }
 }
 
@@ -117,7 +130,7 @@ async fn run_tunnel_session<R, W>(
     tunnel_cfg: &TunnelConfig,
     tun_reader: &mut R,
     tun_writer: &mut W,
-) -> Result<()>
+) -> Result<Duration>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -138,7 +151,7 @@ where
         .load_priv_key_from_pem_file(tls_material.key_pem_file.path().to_str().unwrap())
         .map_err(|e| anyhow::anyhow!("load key: {e}"))?;
 
-    quic_config.set_max_idle_timeout(0);
+    quic_config.set_max_idle_timeout(QUIC_IDLE_TIMEOUT);
     quic_config.set_max_recv_udp_payload_size(MAX_DATAGRAM_SIZE);
     quic_config.set_max_send_udp_payload_size(MAX_DATAGRAM_SIZE);
     quic_config.set_initial_max_data(10_000_000);
@@ -158,6 +171,10 @@ where
     let socket = tokio::net::UdpSocket::bind(bind_addr).await?;
     socket.connect(tunnel_cfg.endpoint).await?;
     let local_addr = socket.local_addr()?;
+    eprintln!(
+        "\r\x1b[2K[udp] Socket ready: local={local_addr}, remote={}",
+        tunnel_cfg.endpoint
+    );
 
     let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
     ring::rand::SystemRandom::new()
@@ -182,9 +199,24 @@ where
         .map_err(|e| anyhow::anyhow!("initial send: {e}"))?;
     socket.send_to(&out[..write], send_info.to).await?;
 
-    // Complete handshake
+    eprintln!(
+        "\r\x1b[2K[quic] Handshake started (timeout={}s)",
+        CONNECTION_TIMEOUT.as_secs()
+    );
+    let handshake_started = Instant::now();
+    let handshake_deadline = tokio::time::Instant::now() + CONNECTION_TIMEOUT;
     loop {
-        let timeout = conn.timeout().unwrap_or(Duration::from_millis(100));
+        let remaining = handshake_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!(
+                "QUIC handshake timed out after {}s",
+                CONNECTION_TIMEOUT.as_secs()
+            );
+        }
+        let timeout = conn
+            .timeout()
+            .unwrap_or(Duration::from_millis(100))
+            .min(remaining);
 
         tokio::select! {
             result = socket.recv(&mut buf) => {
@@ -193,7 +225,9 @@ where
                     to: local_addr,
                     from: tunnel_cfg.endpoint,
                 };
-                conn.recv(&mut buf[..len], recv_info).ok();
+                if let Err(e) = conn.recv(&mut buf[..len], recv_info) {
+                    log::debug!("QUIC handshake receive error: {e}");
+                }
             }
             () = tokio::time::sleep(timeout) => {
                 conn.on_timeout();
@@ -211,10 +245,17 @@ where
         }
 
         if conn.is_established() {
+            eprintln!(
+                "\r\x1b[2K[quic] Handshake succeeded in {:.1}s",
+                handshake_started.elapsed().as_secs_f64()
+            );
             break;
         }
         if conn.is_closed() {
-            bail!("connection closed during handshake");
+            bail!(
+                "QUIC connection closed during handshake: {}",
+                connection_close_reason(&conn)
+            );
         }
     }
 
@@ -251,7 +292,9 @@ where
         .map_err(|e| anyhow::anyhow!("send CONNECT request: {e}"))?;
 
     let flow_id = stream_id / 4;
-    log::debug!("CONNECT request sent on stream {stream_id}, flow_id={flow_id}");
+    eprintln!(
+        "\r\x1b[2K[masque] CONNECT-IP request sent (stream={stream_id}, flow={flow_id}); awaiting HTTP status"
+    );
 
     loop {
         match conn.send(&mut out) {
@@ -263,10 +306,23 @@ where
         }
     }
 
-    // Wait for 2xx
+    // Wait for the CONNECT response, but never let a stalled peer block reconnects indefinitely.
     let mut connect_established = false;
-    for _ in 0..100 {
-        let timeout = conn.timeout().unwrap_or(Duration::from_millis(100));
+    let connect_deadline = tokio::time::Instant::now() + CONNECT_RESPONSE_TIMEOUT;
+    let mut response_status: Option<String> = None;
+    while !connect_established {
+        let remaining = connect_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!(
+                "timed out waiting {}s for CONNECT response (last HTTP status: {})",
+                CONNECT_RESPONSE_TIMEOUT.as_secs(),
+                response_status.as_deref().unwrap_or("none")
+            );
+        }
+        let timeout = conn
+            .timeout()
+            .unwrap_or(Duration::from_millis(100))
+            .min(remaining);
 
         tokio::select! {
             result = socket.recv(&mut buf) => {
@@ -275,7 +331,9 @@ where
                     to: local_addr,
                     from: tunnel_cfg.endpoint,
                 };
-                conn.recv(&mut buf[..len], recv_info).ok();
+                if let Err(e) = conn.recv(&mut buf[..len], recv_info) {
+                    log::debug!("QUIC CONNECT receive error: {e}");
+                }
             }
             () = tokio::time::sleep(timeout) => {
                 conn.on_timeout();
@@ -288,11 +346,12 @@ where
                     for h in &list {
                         if h.name() == b":status" {
                             let status = std::str::from_utf8(h.value()).unwrap_or("?");
-                            log::debug!("CONNECT response status: {status}");
+                            response_status = Some(status.to_string());
+                            eprintln!("\r\x1b[2K[masque] CONNECT response: HTTP {status}");
                             if status.starts_with('2') {
                                 connect_established = true;
                             } else {
-                                bail!("CONNECT rejected with status {status}");
+                                bail!("CONNECT rejected with HTTP status {status}");
                             }
                         }
                     }
@@ -314,19 +373,19 @@ where
             }
         }
 
-        if connect_established {
-            break;
-        }
         if conn.is_closed() {
-            bail!("connection closed before CONNECT response");
+            bail!(
+                "QUIC connection closed before CONNECT response (last HTTP status: {}): {}",
+                response_status.as_deref().unwrap_or("none"),
+                connection_close_reason(&conn)
+            );
         }
     }
 
-    if !connect_established {
-        bail!("timed out waiting for CONNECT response");
-    }
-
-    eprintln!("\r\x1b[2K[connected] MASQUE tunnel established");
+    eprintln!(
+        "\r\x1b[2K[connected] MASQUE tunnel established (HTTP {})",
+        response_status.as_deref().unwrap_or("2xx")
+    );
 
     let stats = Stats::new();
     let session_start = Instant::now();
@@ -370,13 +429,16 @@ where
     // Main data forwarding loop
     let mtu = tunnel_cfg.mtu as usize;
     let mut tun_buf = vec![0u8; mtu + 128];
-    let keepalive_interval = tunnel_cfg.keepalive_period;
+    let keepalive_interval = tunnel_cfg.keepalive_period.max(Duration::from_secs(1));
+    let mut keepalive_deadline = tokio::time::Instant::now() + keepalive_interval;
+    eprintln!(
+        "\r\x1b[2K[quic] Keepalive every {}s; idle timeout={}s",
+        keepalive_interval.as_secs(),
+        QUIC_IDLE_TIMEOUT / 1000
+    );
 
-    let result: Result<()> = loop {
-        let timeout = conn
-            .timeout()
-            .unwrap_or(keepalive_interval)
-            .min(keepalive_interval);
+    let result: Result<Duration> = loop {
+        let quic_timeout = conn.timeout();
 
         tokio::select! {
             // Read from TUN -> send to QUIC
@@ -435,8 +497,20 @@ where
             }
 
             // Timeout handling
-            () = tokio::time::sleep(timeout) => {
+            () = async {
+                if let Some(timeout) = quic_timeout {
+                    tokio::time::sleep(timeout).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
                 conn.on_timeout();
+            }
+
+            () = tokio::time::sleep_until(keepalive_deadline) => {
+                conn.send_ack_eliciting()
+                    .map_err(|e| anyhow::anyhow!("failed to schedule QUIC keepalive: {e}"))?;
+                keepalive_deadline = tokio::time::Instant::now() + keepalive_interval;
             }
         }
 
@@ -512,12 +586,46 @@ where
             .store(qs.retrans as u64, Ordering::Relaxed);
 
         if conn.is_closed() {
-            break Ok(());
+            let reason = connection_close_reason(&conn);
+            eprintln!(
+                "\r\x1b[2K[quic] Connection closed after {}: {reason}",
+                format_duration(session_start.elapsed())
+            );
+            break Ok(session_start.elapsed());
         }
     };
 
     stats_handle.abort();
     result
+}
+
+fn connection_close_reason(conn: &quiche::Connection) -> String {
+    if conn.is_timed_out() {
+        return "QUIC idle timeout".to_string();
+    }
+
+    if let Some(error) = conn.peer_error() {
+        return format_connection_error("peer", error);
+    }
+
+    if let Some(error) = conn.local_error() {
+        return format_connection_error("local", error);
+    }
+
+    "closed without a reported QUIC error code or reason".to_string()
+}
+
+fn format_connection_error(side: &str, error: &quiche::ConnectionError) -> String {
+    let error_type = if error.is_app {
+        "application"
+    } else {
+        "transport"
+    };
+    let reason = String::from_utf8_lossy(&error.reason);
+    format!(
+        "{side} {error_type} close code=0x{:x} ({}), reason={reason:?}",
+        error.error_code, error.error_code
+    )
 }
 
 /// Parse an H3 datagram: `varint(flow_id)` + `varint(context_id)` + IP packet
@@ -632,5 +740,18 @@ mod tests {
         assert_eq!(format_duration(Duration::from_secs(90)), "1m 30s");
         assert_eq!(format_duration(Duration::from_secs(3600)), "1h 00m 00s");
         assert_eq!(format_duration(Duration::from_secs(3661)), "1h 01m 01s");
+    }
+
+    #[test]
+    fn format_connection_error_includes_type_code_and_reason() {
+        let error = quiche::ConnectionError {
+            is_app: true,
+            error_code: 0x42,
+            reason: b"connection rejected".to_vec(),
+        };
+        assert_eq!(
+            format_connection_error("peer", &error),
+            "peer application close code=0x42 (66), reason=\"connection rejected\""
+        );
     }
 }
