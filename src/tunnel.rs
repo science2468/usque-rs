@@ -1,9 +1,7 @@
 use anyhow::{bail, Result};
-use portable_atomic::{AtomicU64, Ordering};
 use quiche::h3::NameValue;
 use ring::rand::SecureRandom;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
@@ -121,61 +119,6 @@ impl HealthCheck {
     }
 }
 
-struct Stats {
-    tx_packets: AtomicU64,
-    rx_packets: AtomicU64,
-    tx_bytes: AtomicU64,
-    rx_bytes: AtomicU64,
-    dropped: AtomicU64,
-    quic_lost: AtomicU64,
-    quic_retrans: AtomicU64,
-}
-
-impl Stats {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            tx_packets: AtomicU64::new(0),
-            rx_packets: AtomicU64::new(0),
-            tx_bytes: AtomicU64::new(0),
-            rx_bytes: AtomicU64::new(0),
-            dropped: AtomicU64::new(0),
-            quic_lost: AtomicU64::new(0),
-            quic_retrans: AtomicU64::new(0),
-        })
-    }
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * KIB;
-    const GIB: u64 = 1024 * MIB;
-    if bytes >= GIB {
-        format!("{:.1} GiB", bytes as f64 / GIB as f64)
-    } else if bytes >= MIB {
-        format!("{:.1} MiB", bytes as f64 / MIB as f64)
-    } else if bytes >= KIB {
-        format!("{:.1} KiB", bytes as f64 / KIB as f64)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn format_duration(d: Duration) -> String {
-    let secs = d.as_secs();
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}m {:02}s", secs / 60, secs % 60)
-    } else {
-        format!(
-            "{}h {:02}m {:02}s",
-            secs / 3600,
-            (secs % 3600) / 60,
-            secs % 60
-        )
-    }
-}
-
 /// Run the MASQUE tunnel, reconnecting automatically when the session ends.
 pub async fn maintain_tunnel(
     config: &Config,
@@ -198,10 +141,7 @@ pub async fn maintain_tunnel(
 
         match run_tunnel_session(config, tunnel_cfg, &mut tun_reader, &mut tun_writer).await {
             Ok(session_duration) => {
-                eprintln!(
-                    "\r\x1b[2K[disconnected] Session ended after {}",
-                    format_duration(session_duration)
-                );
+                eprintln!("\r\x1b[2K[disconnected] Session ended");
                 if session_duration >= STABLE_SESSION_DURATION {
                     reconnect_delay = Duration::from_secs(1);
                 }
@@ -501,33 +441,7 @@ where
         None
     };
 
-    let stats = Stats::new();
     let session_start = Instant::now();
-
-    // Spawn stats display task
-    let stats_display = stats.clone();
-    let stats_handle =
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(1));
-            loop {
-                interval.tick().await;
-                let tx_p = stats_display.tx_packets.load(Ordering::Relaxed);
-                let rx_p = stats_display.rx_packets.load(Ordering::Relaxed);
-                let tx_b = stats_display.tx_bytes.load(Ordering::Relaxed);
-                let rx_b = stats_display.rx_bytes.load(Ordering::Relaxed);
-                let dropped = stats_display.dropped.load(Ordering::Relaxed);
-                let lost = stats_display.quic_lost.load(Ordering::Relaxed);
-                let retrans = stats_display.quic_retrans.load(Ordering::Relaxed);
-                let uptime = session_start.elapsed();
-                eprint!(
-                "\r\x1b[2K[connected {}] tx: {} ({})  rx: {} ({})  drop: {}  lost: {}  retrans: {}",
-                format_duration(uptime),
-                tx_p, format_bytes(tx_b),
-                rx_p, format_bytes(rx_b),
-                dropped, lost, retrans,
-            );
-            }
-        });
 
     // Build the flow_id varint prefix + context_id zero
     let mut flow_prefix = Vec::with_capacity(16);
@@ -565,25 +479,19 @@ where
                 let pkt = &mut tun_buf[..n];
                 match packet::prepare_outgoing(pkt) {
                     Ok(_) => {
-                        let pkt_len = n as u64;
                         let mut dgram = Vec::with_capacity(flow_prefix.len() + n);
                         dgram.extend_from_slice(&flow_prefix);
                         dgram.extend_from_slice(pkt);
 
                         match conn.dgram_send_vec(dgram) {
-                            Ok(()) => {
-                                stats.tx_packets.fetch_add(1, Ordering::Relaxed);
-                                stats.tx_bytes.fetch_add(pkt_len, Ordering::Relaxed);
-                            }
+                            Ok(()) => {}
                             Err(quiche::Error::InvalidState) => {
                                 log::warn!("datagram send: peer doesn't support datagrams");
                             }
                             Err(quiche::Error::Done) => {
-                                stats.dropped.fetch_add(1, Ordering::Relaxed);
                                 log::trace!("datagram send queue full, dropping packet");
                             }
                             Err(e) => {
-                                stats.dropped.fetch_add(1, Ordering::Relaxed);
                                 log::debug!("datagram send error: {e}, generating ICMP");
                                 if let Some(icmp_pkt) = icmp::compose_icmp_too_large(&tun_buf[..n], 1280) {
                                     tokio::io::AsyncWriteExt::write_all(tun_writer, &icmp_pkt).await.ok();
@@ -592,7 +500,6 @@ where
                         }
                     }
                     Err(e) => {
-                        stats.dropped.fetch_add(1, Ordering::Relaxed);
                         log::trace!("dropping outgoing packet: {e}");
                     }
                 }
@@ -698,10 +605,6 @@ where
                             if let Some(health) = health_check.as_mut() {
                                 health.mark_data_received(now);
                             }
-                            stats.rx_packets.fetch_add(1, Ordering::Relaxed);
-                            stats
-                                .rx_bytes
-                                .fetch_add(ip_payload.len() as u64, Ordering::Relaxed);
                             tokio::io::AsyncWriteExt::write_all(tun_writer, ip_payload)
                                 .await
                                 .ok();
@@ -733,24 +636,13 @@ where
             }
         }
 
-        // Update QUIC-level stats
-        let qs = conn.stats();
-        stats.quic_lost.store(qs.lost as u64, Ordering::Relaxed);
-        stats
-            .quic_retrans
-            .store(qs.retrans as u64, Ordering::Relaxed);
-
         if conn.is_closed() {
             let reason = connection_close_reason(&conn);
-            eprintln!(
-                "\r\x1b[2K[quic] Connection closed after {}: {reason}",
-                format_duration(session_start.elapsed())
-            );
+            eprintln!("\r\x1b[2K[quic] Connection closed: {reason}");
             break Ok(session_start.elapsed());
         }
     };
 
-    stats_handle.abort();
     result
 }
 
@@ -933,31 +825,6 @@ mod tests {
         // Just a single byte - can't even decode flow_id
         let dgram = vec![0xFF];
         assert_eq!(parse_datagram(&dgram, 0), None);
-    }
-
-    // ---- format_bytes tests ----
-
-    #[test]
-    fn format_bytes_values() {
-        assert_eq!(format_bytes(0), "0 B");
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(1023), "1023 B");
-        assert_eq!(format_bytes(1024), "1.0 KiB");
-        assert_eq!(format_bytes(1536), "1.5 KiB");
-        assert_eq!(format_bytes(1_048_576), "1.0 MiB");
-        assert_eq!(format_bytes(1_073_741_824), "1.0 GiB");
-    }
-
-    // ---- format_duration tests ----
-
-    #[test]
-    fn format_duration_values() {
-        assert_eq!(format_duration(Duration::from_secs(0)), "0s");
-        assert_eq!(format_duration(Duration::from_secs(59)), "59s");
-        assert_eq!(format_duration(Duration::from_secs(60)), "1m 00s");
-        assert_eq!(format_duration(Duration::from_secs(90)), "1m 30s");
-        assert_eq!(format_duration(Duration::from_secs(3600)), "1h 00m 00s");
-        assert_eq!(format_duration(Duration::from_secs(3661)), "1h 01m 01s");
     }
 
     #[test]
