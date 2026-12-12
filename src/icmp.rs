@@ -1,3 +1,5 @@
+use std::net::Ipv4Addr;
+
 const IPV4_HEADER_LEN: usize = 20;
 const IPV6_HEADER_LEN: usize = 40;
 const ICMP_HEADER_LEN: usize = 8;
@@ -5,6 +7,75 @@ const ICMP_HEADER_LEN: usize = 8;
 const ICMP_TYPE_DEST_UNREACHABLE: u8 = 3;
 const ICMP_CODE_FRAG_NEEDED: u8 = 4;
 const ICMPV6_TYPE_PACKET_TOO_BIG: u8 = 2;
+const ICMPV4_TYPE_ECHO_REPLY: u8 = 0;
+const ICMPV4_TYPE_ECHO_REQUEST: u8 = 8;
+
+pub fn compose_ipv4_echo_request(
+    source: Ipv4Addr,
+    destination: Ipv4Addr,
+    identifier: u16,
+    sequence: u16,
+) -> Vec<u8> {
+    let total_len = IPV4_HEADER_LEN + ICMP_HEADER_LEN;
+    let mut pkt = vec![0u8; total_len];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = 1;
+    pkt[12..16].copy_from_slice(&source.octets());
+    pkt[16..20].copy_from_slice(&destination.octets());
+    let ip_checksum = ipv4_checksum(&pkt[..IPV4_HEADER_LEN]);
+    pkt[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
+
+    let icmp_start = IPV4_HEADER_LEN;
+    pkt[icmp_start] = ICMPV4_TYPE_ECHO_REQUEST;
+    pkt[icmp_start + 4..icmp_start + 6].copy_from_slice(&identifier.to_be_bytes());
+    pkt[icmp_start + 6..icmp_start + 8].copy_from_slice(&sequence.to_be_bytes());
+    let icmp_checksum = internet_checksum(&pkt[icmp_start..]);
+    pkt[icmp_start + 2..icmp_start + 4].copy_from_slice(&icmp_checksum.to_be_bytes());
+
+    pkt
+}
+
+pub fn parse_ipv4_echo_reply(
+    packet: &[u8],
+    expected_source: Ipv4Addr,
+    expected_destination: Ipv4Addr,
+    expected_identifier: u16,
+) -> Option<u16> {
+    if packet.len() < IPV4_HEADER_LEN || packet[0] >> 4 != 4 {
+        return None;
+    }
+
+    let ip_header_len = usize::from(packet[0] & 0x0f) * 4;
+    if ip_header_len < IPV4_HEADER_LEN || packet.len() < ip_header_len {
+        return None;
+    }
+
+    let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    if total_len < ip_header_len + ICMP_HEADER_LEN || total_len > packet.len() {
+        return None;
+    }
+
+    if packet[9] != 1
+        || packet[12..16] != expected_source.octets()
+        || packet[16..20] != expected_destination.octets()
+        || internet_checksum(&packet[..ip_header_len]) != 0
+    {
+        return None;
+    }
+
+    let icmp = &packet[ip_header_len..total_len];
+    if icmp[0] != ICMPV4_TYPE_ECHO_REPLY
+        || icmp[1] != 0
+        || internet_checksum(icmp) != 0
+        || u16::from_be_bytes([icmp[4], icmp[5]]) != expected_identifier
+    {
+        return None;
+    }
+
+    Some(u16::from_be_bytes([icmp[6], icmp[7]]))
+}
 
 /// Compose an ICMP "Packet Too Big" / "Fragmentation Needed" response
 /// for an IP packet that was too large to send as a QUIC datagram.
@@ -192,6 +263,56 @@ mod tests {
         pkt[8..24].copy_from_slice(&src);
         pkt[24..40].copy_from_slice(&dst);
         pkt
+    }
+
+    #[test]
+    fn ipv4_echo_request_has_valid_checksums_and_identifiers() {
+        let source = Ipv4Addr::new(172, 16, 0, 2);
+        let destination = Ipv4Addr::new(1, 1, 1, 1);
+        let request = compose_ipv4_echo_request(source, destination, 0x1234, 7);
+
+        assert_eq!(request[9], 1);
+        assert_eq!(&request[12..16], &source.octets());
+        assert_eq!(&request[16..20], &destination.octets());
+        assert_eq!(internet_checksum(&request[..IPV4_HEADER_LEN]), 0);
+        assert_eq!(request[IPV4_HEADER_LEN], ICMPV4_TYPE_ECHO_REQUEST);
+        assert_eq!(internet_checksum(&request[IPV4_HEADER_LEN..]), 0);
+        assert_eq!(
+            &request[IPV4_HEADER_LEN + 4..IPV4_HEADER_LEN + 8],
+            &[0x12, 0x34, 0, 7]
+        );
+    }
+
+    #[test]
+    fn ipv4_echo_reply_parser_matches_and_validates_reply() {
+        let source = Ipv4Addr::new(172, 16, 0, 2);
+        let destination = Ipv4Addr::new(1, 1, 1, 1);
+        let mut reply = compose_ipv4_echo_request(source, destination, 0x1234, 7);
+
+        reply[12..16].copy_from_slice(&destination.octets());
+        reply[16..20].copy_from_slice(&source.octets());
+        reply[10..12].fill(0);
+        reply[20] = ICMPV4_TYPE_ECHO_REPLY;
+        reply[22..24].fill(0);
+        let icmp_checksum = internet_checksum(&reply[IPV4_HEADER_LEN..]);
+        reply[22..24].copy_from_slice(&icmp_checksum.to_be_bytes());
+        let ip_checksum = ipv4_checksum(&reply[..IPV4_HEADER_LEN]);
+        reply[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
+
+        assert_eq!(
+            parse_ipv4_echo_reply(&reply, destination, source, 0x1234),
+            Some(7)
+        );
+        assert_eq!(
+            parse_ipv4_echo_reply(&reply, destination, source, 0x9999),
+            None
+        );
+
+        reply[20] = ICMPV4_TYPE_ECHO_REQUEST;
+        assert_eq!(
+            parse_ipv4_echo_reply(&reply, destination, source, 0x1234),
+            None
+        );
     }
 
     #[test]

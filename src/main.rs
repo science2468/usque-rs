@@ -226,6 +226,11 @@ async fn cmd_nativetun(
         sni: sni.to_string(),
         keepalive_period,
         mtu,
+        health_check_source: if no_tunnel_ipv4 {
+            None
+        } else {
+            Some(cfg.ipv4.parse()?)
+        },
     };
 
     tunnel::maintain_tunnel(&cfg, &tunnel_cfg, tun_dev).await

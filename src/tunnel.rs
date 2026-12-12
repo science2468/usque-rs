@@ -2,7 +2,7 @@ use anyhow::{bail, Result};
 use portable_atomic::{AtomicU64, Ordering};
 use quiche::h3::NameValue;
 use ring::rand::SecureRandom;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,10 @@ const CONNECT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const STABLE_SESSION_DURATION: Duration = Duration::from_secs(30);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 const QUIC_IDLE_TIMEOUT: u64 = 5_000;
+const HEALTH_CHECK_TARGET: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+const HEALTH_CHECK_MAX_MISSES: u8 = 3;
 
 /// Configuration for a MASQUE tunnel session.
 pub struct TunnelConfig {
@@ -24,6 +28,97 @@ pub struct TunnelConfig {
     pub sni: String,
     pub keepalive_period: Duration,
     pub mtu: u32,
+    pub health_check_source: Option<Ipv4Addr>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("data-plane health check failed: no response from {target} after {missed_probes} probes")]
+struct HealthCheckFailed {
+    target: Ipv4Addr,
+    missed_probes: u8,
+}
+
+struct HealthCheck {
+    source: Ipv4Addr,
+    identifier: u16,
+    next_sequence: u16,
+    pending: Option<(u16, tokio::time::Instant)>,
+    consecutive_misses: u8,
+    next_probe_at: tokio::time::Instant,
+}
+
+impl HealthCheck {
+    fn new(source: Ipv4Addr, identifier: u16) -> Self {
+        Self {
+            source,
+            identifier,
+            next_sequence: 0,
+            pending: None,
+            consecutive_misses: 0,
+            next_probe_at: tokio::time::Instant::now(),
+        }
+    }
+
+    fn deadline(&self) -> tokio::time::Instant {
+        self.pending
+            .map_or(self.next_probe_at, |(_, deadline)| deadline)
+    }
+
+    fn next_probe(&mut self) -> (u16, Vec<u8>) {
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        (
+            sequence,
+            icmp::compose_ipv4_echo_request(
+                self.source,
+                HEALTH_CHECK_TARGET,
+                self.identifier,
+                sequence,
+            ),
+        )
+    }
+
+    fn mark_probe_sent(&mut self, sequence: u16, now: tokio::time::Instant) {
+        self.pending = Some((sequence, now + HEALTH_CHECK_TIMEOUT));
+    }
+
+    fn defer_probe(&mut self, now: tokio::time::Instant) {
+        self.next_probe_at = now + Duration::from_secs(1);
+    }
+
+    fn handle_reply(&mut self, packet: &[u8], now: tokio::time::Instant) -> bool {
+        let Some(sequence) =
+            icmp::parse_ipv4_echo_reply(packet, HEALTH_CHECK_TARGET, self.source, self.identifier)
+        else {
+            return false;
+        };
+
+        if self.pending.is_some_and(|(pending, _)| pending == sequence) {
+            self.pending = None;
+            self.consecutive_misses = 0;
+            self.next_probe_at = now + HEALTH_CHECK_INTERVAL;
+        }
+        true
+    }
+
+    fn mark_data_received(&mut self, now: tokio::time::Instant) {
+        self.pending = None;
+        self.consecutive_misses = 0;
+        self.next_probe_at = now + HEALTH_CHECK_INTERVAL;
+    }
+
+    fn record_timeout(&mut self, now: tokio::time::Instant) -> bool {
+        if self.pending.is_some_and(|(_, deadline)| now >= deadline) {
+            self.pending = None;
+            self.consecutive_misses += 1;
+            log::warn!(
+                "data-plane probe timed out ({}/{})",
+                self.consecutive_misses,
+                HEALTH_CHECK_MAX_MISSES
+            );
+        }
+        self.consecutive_misses >= HEALTH_CHECK_MAX_MISSES
+    }
 }
 
 struct Stats {
@@ -113,6 +208,9 @@ pub async fn maintain_tunnel(
             }
             Err(e) => {
                 eprintln!("\r\x1b[2K[connection failed] {e:#}");
+                if e.downcast_ref::<HealthCheckFailed>().is_some() {
+                    reconnect_delay = Duration::from_secs(1);
+                }
             }
         }
 
@@ -387,6 +485,22 @@ where
         response_status.as_deref().unwrap_or("2xx")
     );
 
+    let mut health_check = if let Some(source) = tunnel_cfg.health_check_source {
+        let mut identifier = [0u8; 2];
+        ring::rand::SystemRandom::new()
+            .fill(&mut identifier)
+            .map_err(|_| anyhow::anyhow!("RNG failure for data-plane health check"))?;
+        eprintln!(
+            "\r\x1b[2K[health] Probing {HEALTH_CHECK_TARGET} every {}s; reconnecting after {} missed probes",
+            HEALTH_CHECK_INTERVAL.as_secs(),
+            HEALTH_CHECK_MAX_MISSES
+        );
+        Some(HealthCheck::new(source, u16::from_be_bytes(identifier)))
+    } else {
+        eprintln!("\r\x1b[2K[health] IPv4 data-plane health check disabled");
+        None
+    };
+
     let stats = Stats::new();
     let session_start = Instant::now();
 
@@ -436,9 +550,9 @@ where
         keepalive_interval.as_secs(),
         QUIC_IDLE_TIMEOUT / 1000
     );
-
     let result: Result<Duration> = loop {
         let quic_timeout = conn.timeout();
+        let health_deadline = health_check.as_ref().map(HealthCheck::deadline);
 
         tokio::select! {
             // Read from TUN -> send to QUIC
@@ -512,6 +626,37 @@ where
                     .map_err(|e| anyhow::anyhow!("failed to schedule QUIC keepalive: {e}"))?;
                 keepalive_deadline = tokio::time::Instant::now() + keepalive_interval;
             }
+
+            () = async {
+                if let Some(deadline) = health_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let now = tokio::time::Instant::now();
+                let health = health_check.as_mut().expect("deadline requires health check");
+                if health.record_timeout(now) {
+                    break Err(anyhow::Error::new(HealthCheckFailed {
+                        target: HEALTH_CHECK_TARGET,
+                        missed_probes: health.consecutive_misses,
+                    }));
+                }
+
+                let (sequence, mut probe) = health.next_probe();
+                if let Err(e) = packet::prepare_outgoing(&mut probe) {
+                    break Err(anyhow::anyhow!("failed to prepare health probe: {e}"));
+                }
+                let mut datagram = Vec::with_capacity(flow_prefix.len() + probe.len());
+                datagram.extend_from_slice(&flow_prefix);
+                datagram.extend_from_slice(&probe);
+
+                match conn.dgram_send_vec(datagram) {
+                    Ok(()) => health.mark_probe_sent(sequence, now),
+                    Err(quiche::Error::Done) => health.defer_probe(now),
+                    Err(e) => break Err(anyhow::anyhow!("failed to send health probe: {e}")),
+                }
+            }
         }
 
         // After any event, drain all pending UDP packets from the socket.
@@ -543,6 +688,16 @@ where
                 Ok(dgram) => {
                     if let Some(ip_payload) = parse_datagram(&dgram, flow_id) {
                         if packet::validate_incoming(ip_payload).is_ok() {
+                            let now = tokio::time::Instant::now();
+                            if health_check
+                                .as_mut()
+                                .is_some_and(|health| health.handle_reply(ip_payload, now))
+                            {
+                                continue;
+                            }
+                            if let Some(health) = health_check.as_mut() {
+                                health.mark_data_received(now);
+                            }
                             stats.rx_packets.fetch_add(1, Ordering::Relaxed);
                             stats
                                 .rx_bytes
@@ -654,6 +809,69 @@ fn parse_datagram(dgram: &[u8], expected_flow_id: u64) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn checksum(data: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        for chunk in data.chunks(2) {
+            let word = if chunk.len() == 2 {
+                u16::from_be_bytes([chunk[0], chunk[1]])
+            } else {
+                u16::from_be_bytes([chunk[0], 0])
+            };
+            sum += u32::from(word);
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    #[test]
+    fn health_check_reconnects_after_three_unanswered_probes() {
+        let start = tokio::time::Instant::now();
+        let mut health = HealthCheck::new(Ipv4Addr::new(172, 16, 0, 2), 42);
+        let mut now = start;
+
+        for missed in 1..=HEALTH_CHECK_MAX_MISSES {
+            let (sequence, _) = health.next_probe();
+            health.mark_probe_sent(sequence, now);
+            now += HEALTH_CHECK_TIMEOUT;
+            assert_eq!(
+                health.record_timeout(now),
+                missed == HEALTH_CHECK_MAX_MISSES
+            );
+            assert_eq!(health.consecutive_misses, missed);
+        }
+    }
+
+    #[test]
+    fn health_check_reply_resets_missed_probes() {
+        let start = tokio::time::Instant::now();
+        let source = Ipv4Addr::new(172, 16, 0, 2);
+        let mut health = HealthCheck::new(source, 42);
+
+        let (first_sequence, _) = health.next_probe();
+        health.mark_probe_sent(first_sequence, start);
+        assert!(!health.record_timeout(start + HEALTH_CHECK_TIMEOUT));
+
+        let now = start + HEALTH_CHECK_TIMEOUT;
+        let (sequence, mut reply) = health.next_probe();
+        health.mark_probe_sent(sequence, now);
+        reply[12..16].copy_from_slice(&HEALTH_CHECK_TARGET.octets());
+        reply[16..20].copy_from_slice(&source.octets());
+        reply[10..12].fill(0);
+        reply[20] = 0;
+        reply[22..24].fill(0);
+        let icmp_checksum = checksum(&reply[20..]);
+        reply[22..24].copy_from_slice(&icmp_checksum.to_be_bytes());
+        let ip_checksum = checksum(&reply[..20]);
+        reply[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
+
+        let received_at = now + Duration::from_secs(1);
+        assert!(health.handle_reply(&reply, received_at));
+        assert_eq!(health.consecutive_misses, 0);
+        assert_eq!(health.deadline(), received_at + HEALTH_CHECK_INTERVAL);
+    }
 
     // ---- parse_datagram tests ----
 

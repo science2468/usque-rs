@@ -22,6 +22,7 @@ Since my router is a literal **hot potato**, I wanted to get this working with z
 
 **usque-rs (Rust):**
 - Reconnects automatically after disconnections.
+- When no inbound IP traffic is received, probes the IPv4 data plane with ICMP to `1.1.1.1` every 5 seconds and reconnects after 3 missed responses; health-check failures retry after 1 second.
 - Times out stalled QUIC handshakes and CONNECT responses after 30 seconds, sends QUIC keepalive probes, and reports HTTP statuses and QUIC close codes.
 - Tries to grow the packet size on the fly using protocol-supported PMTU discovery :tm:.
 
